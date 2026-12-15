@@ -1,0 +1,179 @@
+# Azure DevOps conversion of .github/workflows/validate.yml (Accelerator part).
+# Checks Accelerator changes without provisioning any cloud resources.
+#
+# Not converted (GitHub-specific):
+#   - dependency-review: uses actions/dependency-review-action. Use GitHub
+#     Advanced Security for Azure DevOps (AdvancedSecurity-Dependency-Scanning@1)
+#     if it is licensed.
+#   - workflow-docs: checks the generated inventory of .github/workflows.
+
+trigger:
+  batch: true
+  branches:
+    include:
+      - main
+
+# Only applies to GitHub/Bitbucket repositories. For Azure Repos, add this
+# pipeline as a build validation in the branch policy of main.
+pr:
+  autoCancel: true
+  branches:
+    include:
+      - '*'
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  TOFU_VERSION: '1.12.5'
+  TFLINT_VERSION: 'v0.60.0'
+  TF_PLUGIN_CACHE_DIR: $(Pipeline.Workspace)/.terraform.d/plugin-cache
+
+jobs:
+  - job: changes
+    displayName: Accelerator change scope
+    timeoutInMinutes: 5
+    steps:
+      - checkout: self
+        fetchDepth: 0
+
+      - task: UseNode@1
+        displayName: Setup Node.js 22
+        inputs:
+          version: '22.x'
+
+      - bash: |
+          set -euo pipefail
+          node --test bin/opnsense/image.test.mjs
+          node bin/opnsense-image.mjs select "$AGENT_TEMPDIRECTORY/opnsense.lock.json"
+        displayName: Check signed OPNsense selection and deployment lock
+
+      - bash: |
+          set -euo pipefail
+          set_scope() { echo "##vso[task.setvariable variable=accelerator;isOutput=true]$1"; }
+
+          # Azure DevOps has no "previous SHA" of a push (github.event.before).
+          # Manual, CI and scheduled runs therefore always run all checks; pull
+          # requests are compared with the merge base of the target branch.
+          if [[ "$BUILD_REASON" != "PullRequest" ]]; then
+            set_scope true
+            exit 0
+          fi
+
+          target="${SYSTEM_PULLREQUEST_TARGETBRANCH#refs/heads/}"
+          if ! base="$(git merge-base "origin/$target" HEAD 2>/dev/null)"; then
+            echo "##vso[task.logissue type=warning]Comparison base unavailable; running all Accelerator checks."
+            set_scope true
+            exit 0
+          fi
+
+          if git diff --quiet "$base" HEAD -- src mise.toml .tflint.hcl .pre-commit-config.yaml \
+               .azure-pipelines/accelerator-validate.yml .azure-pipelines/templates; then
+            set_scope false
+          else
+            status=$?
+            if [[ "$status" -ne 1 ]]; then
+              echo "##vso[task.logissue type=error]Unable to determine Accelerator change scope."
+              exit "$status"
+            fi
+            set_scope true
+          fi
+        name: scope
+        displayName: Detect native infrastructure changes
+
+  # As in GitHub, the checks still run when the scope job itself fails,
+  # so a broken scope detection never hides Accelerator results.
+  - job: format
+    displayName: Format
+    dependsOn: changes
+    condition: and(not(canceled()), or(notIn(dependencies.changes.result, 'Succeeded', 'SucceededWithIssues'), eq(dependencies.changes.outputs['scope.accelerator'], 'true')))
+    timeoutInMinutes: 10
+    steps:
+      - checkout: self
+      - template: templates/install-opentofu.yml
+        parameters:
+          version: ${{ variables.TOFU_VERSION }}
+      - bash: tofu -chdir=src fmt -check -diff -recursive
+        displayName: Check formatting
+
+  - job: tflint
+    displayName: TFLint
+    dependsOn: changes
+    condition: and(not(canceled()), or(notIn(dependencies.changes.result, 'Succeeded', 'SucceededWithIssues'), eq(dependencies.changes.outputs['scope.accelerator'], 'true')))
+    timeoutInMinutes: 10
+    steps:
+      - checkout: self
+      - template: templates/install-tflint.yml
+        parameters:
+          version: ${{ variables.TFLINT_VERSION }}
+      - bash: tflint --version
+        displayName: Show version
+      - bash: tflint --chdir=src --init
+        displayName: Init TFLint
+      - bash: tflint --chdir=src --recursive --format compact --minimum-failure-severity=warning --disable-rule=terraform_unused_declarations --disable-rule=terraform_required_providers
+        displayName: Run TFLint (blocking except unused declarations)
+      - bash: tflint --chdir=src --recursive --format compact --only=terraform_unused_declarations
+        displayName: Run TFLint (unused declarations report only)
+        continueOnError: true
+
+  - job: validate
+    displayName: Validate
+    dependsOn: changes
+    condition: and(not(canceled()), or(notIn(dependencies.changes.result, 'Succeeded', 'SucceededWithIssues'), eq(dependencies.changes.outputs['scope.accelerator'], 'true')))
+    timeoutInMinutes: 20
+    steps:
+      - checkout: self
+      - template: templates/install-opentofu.yml
+        parameters:
+          version: ${{ variables.TOFU_VERSION }}
+      - template: templates/tofu-plugin-cache.yml
+      - bash: |
+          set -euo pipefail
+          mapfile -t terraform_directories < <(
+            find src -type f -name '*.tf' -not -path '*/.terraform/*' -printf '%h\n' | sort -u
+          )
+
+          for directory in "${terraform_directories[@]}"; do
+            echo "Validating $directory"
+            tofu -chdir="$directory" init -backend=false -input=false -no-color
+            tofu -chdir="$directory" validate -no-color
+          done
+        displayName: Initialize and validate Terraform configurations
+
+  - job: test
+    displayName: Configuration Tests
+    dependsOn: changes
+    condition: and(not(canceled()), or(notIn(dependencies.changes.result, 'Succeeded', 'SucceededWithIssues'), eq(dependencies.changes.outputs['scope.accelerator'], 'true')))
+    timeoutInMinutes: 20
+    steps:
+      - checkout: self
+      - template: templates/install-opentofu.yml
+        parameters:
+          version: ${{ variables.TOFU_VERSION }}
+      - template: templates/tofu-plugin-cache.yml
+
+      - bash: tofu -chdir=src init -backend=false -input=false -no-color
+        displayName: Initialize test configuration
+
+      - bash: |
+          set -euo pipefail
+          python3 -m unittest discover -s src/tests -p 'test_firewall_*.py'
+          python3 src/tests/check-firewall-ephemeral.py
+        displayName: Test firewall initialization, HA sync and ephemeral credentials
+
+      - bash: |
+          set -euo pipefail
+          tofu -chdir=src test -no-color
+          python3 -m unittest discover -s src/retirement -p 'test_*.py'
+          tofu -chdir=src/retirement init -backend=false -input=false -lockfile=readonly -no-color
+          tofu -chdir=src/retirement validate -no-color
+          tofu -chdir=src/retirement test -no-color
+          LZC_TEST_TOFU_BIN="$(command -v tofu)" LZC_TEST_PROVIDER_MIRROR="$PWD/src/retirement/.terraform/providers" python3 -m unittest discover -s src/tests -p test_retirement_native.py
+          LZC_TEST_TOFU_BIN="$(command -v tofu)" LZC_TEST_PROVIDER_MIRROR="$PWD/src/.terraform/providers" python3 src/tests/test_audit_bucket_lifecycle.py
+        displayName: Run configuration tests
+
+      - bash: |
+          set -euo pipefail
+          tofu -chdir=src/application init -backend=false -input=false -no-color
+          tofu -chdir=src/application test -no-color
+        displayName: Run independent Application configuration tests

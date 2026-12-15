@@ -1,0 +1,24 @@
+# Azure DevOps conversion of .github/workflows/verify-deployment.yml (manual run).
+# Exercises a real Accelerator deployment and cleanup in the test organization.
+# The reusable part (workflow_call) lives in templates/verify-deployment-job.yml.
+
+trigger: none
+pr: none
+
+parameters:
+  - name: var_file
+    displayName: Variable file below src/ that the cycle deploys
+    type: string
+    default: config/hub-and-spoke-firewall.tfvars
+
+# Queue runs behind each other on the environment's Exclusive Lock
+# (GitHub: concurrency group landing-zone-test, cancel-in-progress: false).
+lockBehavior: sequential
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - template: templates/verify-deployment-job.yml
+    parameters:
+      varFile: ${{ parameters.var_file }}

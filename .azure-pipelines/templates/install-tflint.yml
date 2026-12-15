@@ -1,0 +1,25 @@
+# Installs a pinned TFLint release on a Linux agent and verifies the download
+# against the release's checksums.txt. Replaces terraform-linters/setup-tflint.
+parameters:
+  - name: version
+    type: string
+
+steps:
+  - bash: |
+      set -euo pipefail
+      dir="$AGENT_TOOLSDIRECTORY/tflint/$TFLINT_INSTALL_VERSION"
+      if [[ ! -x "$dir/tflint" ]]; then
+        tmp="$(mktemp -d)"
+        asset="tflint_linux_amd64.zip"
+        base="https://github.com/terraform-linters/tflint/releases/download/${TFLINT_INSTALL_VERSION}"
+        curl -fsSL --retry 3 -o "$tmp/$asset" "$base/$asset"
+        curl -fsSL --retry 3 -o "$tmp/checksums.txt" "$base/checksums.txt"
+        (cd "$tmp" && grep -E "[[:space:]]${asset}\$" checksums.txt | sha256sum -c -)
+        mkdir -p "$dir"
+        unzip -q -o "$tmp/$asset" tflint -d "$dir"
+        rm -rf "$tmp"
+      fi
+      echo "##vso[task.prependpath]$dir"
+    displayName: Setup TFLint ${{ parameters.version }}
+    env:
+      TFLINT_INSTALL_VERSION: ${{ parameters.version }}

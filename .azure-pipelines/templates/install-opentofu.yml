@@ -1,0 +1,26 @@
+# Installs a pinned OpenTofu release on a Linux agent and verifies the
+# download against the release's SHA256SUMS. Replaces opentofu/setup-opentofu.
+parameters:
+  - name: version
+    type: string
+
+steps:
+  - bash: |
+      set -euo pipefail
+      dir="$AGENT_TOOLSDIRECTORY/opentofu/$TOFU_INSTALL_VERSION"
+      if [[ ! -x "$dir/tofu" ]]; then
+        tmp="$(mktemp -d)"
+        asset="tofu_${TOFU_INSTALL_VERSION}_linux_amd64.zip"
+        base="https://github.com/opentofu/opentofu/releases/download/v${TOFU_INSTALL_VERSION}"
+        curl -fsSL --retry 3 -o "$tmp/$asset" "$base/$asset"
+        curl -fsSL --retry 3 -o "$tmp/SHA256SUMS" "$base/tofu_${TOFU_INSTALL_VERSION}_SHA256SUMS"
+        (cd "$tmp" && grep -E "[[:space:]]${asset}\$" SHA256SUMS | sha256sum -c -)
+        mkdir -p "$dir"
+        unzip -q -o "$tmp/$asset" tofu -d "$dir"
+        rm -rf "$tmp"
+      fi
+      echo "##vso[task.prependpath]$dir"
+      "$dir/tofu" version
+    displayName: Setup OpenTofu ${{ parameters.version }}
+    env:
+      TOFU_INSTALL_VERSION: ${{ parameters.version }}
