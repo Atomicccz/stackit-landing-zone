@@ -1,0 +1,13 @@
+# Restores/saves the OpenTofu provider plugin cache. Replaces actions/cache.
+# Expects TOFU_VERSION and TF_PLUGIN_CACHE_DIR as pipeline variables.
+steps:
+  - task: Cache@2
+    displayName: Cache provider plugins
+    inputs:
+      key: 'tofu-plugins | "$(Agent.OS)" | "$(TOFU_VERSION)" | src/**/terraform.tf'
+      restoreKeys: |
+        tofu-plugins | "$(Agent.OS)" | "$(TOFU_VERSION)"
+      path: $(TF_PLUGIN_CACHE_DIR)
+
+  - bash: mkdir -p "$TF_PLUGIN_CACHE_DIR"
+    displayName: Create plugin cache directory

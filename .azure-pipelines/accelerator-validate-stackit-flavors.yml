@@ -1,0 +1,26 @@
+# Azure DevOps conversion of .github/workflows/validate-stackit-flavors.yml.
+# Compares the configured machine flavors with the live STACKIT catalogue.
+# Reads the public catalogue only; no credentials, no deployment.
+
+trigger: none
+pr: none
+
+schedules:
+  - cron: '17 5 * * 1'
+    displayName: Weekly, Monday 05:17 UTC
+    branches:
+      include:
+        - main
+    always: true
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - job: validate
+    displayName: Validate live flavors
+    timeoutInMinutes: 30
+    steps:
+      - checkout: self
+      - bash: python3 docs/diagrams/scripts/validate_stackit_flavors.py
+        displayName: Validate configured flavors against STACKIT SKUs

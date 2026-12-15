@@ -1,0 +1,129 @@
+# Azure DevOps conversion of .github/workflows/publish-release.yml.
+# Publishes an Accelerator release after a real deployment verification.
+#
+# GitHub Releases and GitHub build provenance attestations do not exist in
+# Azure DevOps. This pipeline therefore:
+#   - creates and pushes the git tag (as `gh release create` did),
+#   - builds source archives (tar.gz + zip) of that tag,
+#   - writes release notes from the commits since the previous tag,
+#   - writes SHA256SUMS and an UNSIGNED provenance.json,
+#   - publishes everything as pipeline artifact "release-<version>".
+
+trigger: none
+pr: none
+
+parameters:
+  - name: version
+    displayName: Version tag for the release (e.g., 2026-02-16)
+    type: string
+
+lockBehavior: sequential
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: verify
+    displayName: Verify Deployment
+    condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    jobs:
+      - template: templates/verify-deployment-job.yml
+
+  - stage: publish
+    displayName: Publish
+    dependsOn: verify
+    jobs:
+      - job: publish
+        displayName: Publish
+        timeoutInMinutes: 30
+        variables:
+          RELEASE_VERSION: ${{ parameters.version }}
+        steps:
+          # Pushing the tag needs "Contribute" and "Create tag" for the
+          # project's Build Service identity on this repository.
+          - checkout: self
+            fetchDepth: 0
+            fetchTags: true
+            persistCredentials: true
+
+          - bash: |
+              set -euo pipefail
+              if [[ ! "$RELEASE_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] \
+                 || ! git check-ref-format "refs/tags/$RELEASE_VERSION"; then
+                echo "##vso[task.logissue type=error]Invalid version tag: $RELEASE_VERSION"
+                exit 1
+              fi
+              if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_VERSION" >/dev/null; then
+                echo "##vso[task.logissue type=error]Tag $RELEASE_VERSION already exists."
+                exit 1
+              fi
+              echo "Release version: $RELEASE_VERSION"
+            displayName: Determine version
+
+          - bash: |
+              set -euo pipefail
+              git tag "$RELEASE_VERSION" "$BUILD_SOURCEVERSION"
+              git push origin "refs/tags/$RELEASE_VERSION"
+            displayName: Create release tag
+
+          - bash: |
+              set -euo pipefail
+              name="${BUILD_REPOSITORY_NAME##*/}-${RELEASE_VERSION}"
+              out="$BUILD_ARTIFACTSTAGINGDIRECTORY/release"
+              mkdir -p "$out"
+
+              git archive --format=tar.gz --prefix="$name/" -o "$out/$name.tar.gz" "$RELEASE_VERSION"
+              git archive --format=zip --prefix="$name/" -o "$out/$name.zip" "$RELEASE_VERSION"
+
+              previous="$(git describe --tags --abbrev=0 "$RELEASE_VERSION^" 2>/dev/null || true)"
+              {
+                echo "# $RELEASE_VERSION"
+                echo
+                if [[ -n "$previous" ]]; then
+                  echo "Changes since $previous:"
+                  echo
+                  git log --first-parent --pretty='- %s (%h)' "$previous..$RELEASE_VERSION"
+                else
+                  echo "First release."
+                fi
+              } > "$out/RELEASE_NOTES.md"
+
+              (cd "$out" && sha256sum "$name.tar.gz" "$name.zip" > SHA256SUMS)
+
+              python3 - "$out" "$name" <<'PY'
+              import hashlib, json, os, sys
+              from datetime import datetime, timezone
+              out, name = sys.argv[1], sys.argv[2]
+              def sha256(path):
+                  h = hashlib.sha256()
+                  with open(path, "rb") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          h.update(chunk)
+                  return h.hexdigest()
+              env = os.environ
+              run_url = f'{env["SYSTEM_COLLECTIONURI"]}{env["SYSTEM_TEAMPROJECT"]}/_build/results?buildId={env["BUILD_BUILDID"]}'
+              provenance = {
+                  "_note": "Unsigned build metadata, not a GitHub/Sigstore attestation.",
+                  "subjects": [
+                      {"name": f, "sha256": sha256(os.path.join(out, f))}
+                      for f in (f"{name}.tar.gz", f"{name}.zip")
+                  ],
+                  "version": env["RELEASE_VERSION"],
+                  "repository": env["BUILD_REPOSITORY_URI"],
+                  "commit": env["BUILD_SOURCEVERSION"],
+                  "sourceBranch": env["BUILD_SOURCEBRANCH"],
+                  "pipeline": env["BUILD_DEFINITIONNAME"],
+                  "runId": env["BUILD_BUILDID"],
+                  "runUrl": run_url,
+                  "createdAt": datetime.now(timezone.utc).isoformat(),
+              }
+              with open(os.path.join(out, "provenance.json"), "w") as f:
+                  json.dump(provenance, f, indent=2)
+                  f.write("\n")
+              PY
+              ls -la "$out"
+            displayName: Build release artifacts
+
+          - publish: $(Build.ArtifactStagingDirectory)/release
+            artifact: release-$(RELEASE_VERSION)
+            displayName: Publish release artifacts

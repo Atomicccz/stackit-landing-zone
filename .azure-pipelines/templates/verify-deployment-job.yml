@@ -1,0 +1,258 @@
+# Azure DevOps conversion of .github/workflows/verify-deployment.yml.
+# Real plan, apply and destroy against the STACKIT test organization.
+# Used by accelerator-verify-deployment.yml and accelerator-publish-release.yml.
+#
+# Prerequisites (see .azure-pipelines/README.md):
+#   - STACKIT extension "STACKIT Service Connection" (task StackitAuthenticate@1)
+#   - STACKIT service connection (WIF) for the test service account
+#   - Environment for approvals and serialisation (Exclusive Lock check)
+#   - Variable group with the test organization values and state credentials
+parameters:
+  - name: varFile
+    type: string
+    default: config/hub-and-spoke-firewall.tfvars
+  - name: stackitServiceConnection
+    type: string
+    default: stackit-landing-zone-test
+  - name: environment
+    type: string
+    default: terraform-plan
+  - name: variableGroup
+    type: string
+    default: landing-zone-test
+  - name: tofuVersion
+    type: string
+    default: '1.12.5'
+
+jobs:
+  - deployment: cycle
+    displayName: Plan, apply and destroy
+    timeoutInMinutes: 120
+    # Approvals and the GitHub concurrency group "landing-zone-test" both come
+    # from the environment: add an approval and an "Exclusive Lock" check there.
+    environment: ${{ parameters.environment }}
+    variables:
+      - group: ${{ parameters.variableGroup }}
+      - name: TF_IN_AUTOMATION
+        value: 'true'
+      - name: TF_INPUT
+        value: 'false'
+      - name: VAR_FILE
+        value: ${{ parameters.varFile }}
+      # Never exported as TF_VAR_*: a -var-file outranks them, so the placeholders
+      # in the tfvars file would win and apply would reject the saved plan.
+      - name: STACKIT_USE_OIDC
+        value: 'true'
+      - name: CI_COMPANY_CODE
+        value: lzaci
+      # Keeps the cycle's folder tree apart from anything else in the test organization.
+      - name: FOLDER_PREFIX
+        value: 'CI Verification -'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - download: none
+
+            - checkout: self
+
+            # Sets STACKIT_SERVICE_ACCOUNT_EMAIL and STACKIT_SERVICE_CONNECTION_ID.
+            # The STACKIT provider then fetches the Azure DevOps OIDC token itself
+            # via SYSTEM_OIDCREQUESTURI + SYSTEM_ACCESSTOKEN (replaces id-token: write).
+            - task: StackitAuthenticate@1
+              displayName: Authenticate with STACKIT (WIF)
+              inputs:
+                serviceConnection: ${{ parameters.stackitServiceConnection }}
+
+            - bash: |
+                set -euo pipefail
+                if [[ "$VAR_FILE" = /* || "$VAR_FILE" == *".."* || ! -f "src/$VAR_FILE" ]]; then
+                  echo "##vso[task.logissue type=error]var_file must reference an existing file below src (current value: $VAR_FILE)."
+                  exit 1
+                fi
+                missing=""
+                require() {
+                  # An undefined secret mapped with $(NAME) stays the literal text "$(NAME)".
+                  if [[ -z "$2" || "$2" == '$('* ]]; then
+                    missing="$missing $1"
+                  fi
+                }
+
+                require STACKIT_SERVICE_ACCOUNT_EMAIL "${STACKIT_SERVICE_ACCOUNT_EMAIL:-}"
+                require STACKIT_SERVICE_CONNECTION_ID "${STACKIT_SERVICE_CONNECTION_ID:-}"
+                require LZ_TEST_ORGANIZATION_ID "${LZ_TEST_ORGANIZATION_ID:-}"
+                require LZ_TEST_REGION "${LZ_TEST_REGION:-}"
+                require LZ_TEST_STATE_BUCKET "${LZ_TEST_STATE_BUCKET:-}"
+                require LZ_TEST_STATE_ACCESS_KEY_ID "$AWS_ACCESS_KEY_ID"
+                require LZ_TEST_STATE_SECRET_ACCESS_KEY "$AWS_SECRET_ACCESS_KEY"
+
+                if [[ -n "$missing" ]]; then
+                  echo "##vso[task.logissue type=error]Missing service connection or variable group values:$missing"
+                  echo "##vso[task.logissue type=error]An unset variable becomes an empty string, not a default. Refusing to deploy."
+                  exit 1
+                fi
+              displayName: Check inputs
+              env:
+                AWS_ACCESS_KEY_ID: $(LZ_TEST_STATE_ACCESS_KEY_ID)
+                AWS_SECRET_ACCESS_KEY: $(LZ_TEST_STATE_SECRET_ACCESS_KEY)
+
+            - bash: |
+                set -euo pipefail
+                rendered="$AGENT_TEMPDIRECTORY/rendered.tfvars"
+
+                sed \
+                  -e "s|^organization_id[[:space:]]*=.*|organization_id = \"${LZ_TEST_ORGANIZATION_ID}\"|" \
+                  -e "s|^company_code[[:space:]]*=.*|company_code = \"${CI_COMPANY_CODE}\"|" \
+                  -e "s|owner@example\.com|${STACKIT_SERVICE_ACCOUNT_EMAIL}|g" \
+                  -e "s|example-corp|ci-verify-${CI_COMPANY_CODE}|g" \
+                  "src/$VAR_FILE" > "$rendered"
+
+                cat >> "$rendered" <<HCL
+
+                rm_folders = {
+                  platform                = { name = "${FOLDER_PREFIX} Platform", owner_emails = [], reader_emails = [] }
+                  landing_zones_corporate = { name = "${FOLDER_PREFIX} Landing Zones - Corp", owner_emails = [], reader_emails = [] }
+                  landing_zones_public    = { name = "${FOLDER_PREFIX} Landing Zones - Public", owner_emails = [], reader_emails = [] }
+                  sandboxes               = { name = "${FOLDER_PREFIX} Sandboxes", owner_emails = [], reader_emails = [] }
+                }
+                HCL
+
+                if grep -nE '^[[:space:]]*[^[:space:]#/].*(@example\.[a-z]+|example-corp|00000000-0000-0000-0000-000000000000)' "$rendered"; then
+                  echo "##vso[task.logissue type=error]Placeholders survived rendering. Extend the substitutions in this step before deploying."
+                  exit 1
+                fi
+                echo "##vso[task.setvariable variable=RENDERED_TFVARS]$rendered"
+              displayName: Render the configuration for the test organization
+
+            - task: UseNode@1
+              displayName: Setup Node.js 22
+              inputs:
+                version: '22.x'
+
+            - bash: |
+                set -euo pipefail
+                digest=$(node bin/opnsense-image.mjs select "$AGENT_TEMPDIRECTORY/opnsense.lock.json")
+                echo "##vso[task.setvariable variable=OPNSENSE_DIGEST]$digest"
+              displayName: Select signed OPNsense release
+
+            # Cache@2 caches directories, not single files: the image is kept in
+            # a separate folder and hard-linked into src/.
+            - task: Cache@2
+              displayName: Restore OPNsense image cache
+              inputs:
+                key: 'opnsense-image | "$(OPNSENSE_DIGEST)"'
+                path: $(Pipeline.Workspace)/opnsense-image-cache
+
+            - bash: |
+                set -euo pipefail
+                cache="$PIPELINE_WORKSPACE/opnsense-image-cache"
+                mkdir -p "$cache"
+                if [[ -f "$cache/firewall-image.qcow2" ]]; then
+                  ln -f "$cache/firewall-image.qcow2" src/firewall-image.qcow2 2>/dev/null \
+                    || cp "$cache/firewall-image.qcow2" src/firewall-image.qcow2
+                fi
+                node bin/opnsense-image.mjs prepare "$AGENT_TEMPDIRECTORY/opnsense.lock.json"
+                if [[ ! -f "$cache/firewall-image.qcow2" ]]; then
+                  ln -f src/firewall-image.qcow2 "$cache/firewall-image.qcow2" 2>/dev/null \
+                    || cp src/firewall-image.qcow2 "$cache/firewall-image.qcow2"
+                fi
+              displayName: Prepare and verify the selected image
+
+            - template: install-opentofu.yml
+              parameters:
+                version: ${{ parameters.tofuVersion }}
+
+            - bash: |
+                set -euo pipefail
+                cat > src/backend_ci.tf <<'HCL'
+                terraform {
+                  backend "s3" {
+                    use_path_style              = true
+                    use_lockfile                = true
+                    skip_credentials_validation = true
+                    skip_region_validation      = true
+                    skip_metadata_api_check     = true
+                    skip_requesting_account_id  = true
+                    skip_s3_checksum            = true
+                  }
+                }
+                HCL
+              displayName: Select the test state backend
+
+            - bash: |
+                set -euo pipefail
+                tofu -chdir=src init \
+                  -input=false \
+                  -no-color \
+                  -backend-config="bucket=$LZ_TEST_STATE_BUCKET" \
+                  -backend-config="key=landing-zone-test/terraform.tfstate" \
+                  -backend-config="region=$LZ_TEST_REGION" \
+                  -backend-config="endpoints={s3=\"https://object.storage.$LZ_TEST_REGION.onstackit.cloud\"}"
+                # Replaces steps.init.outcome == 'success' in the cleanup conditions.
+                echo "##vso[task.setvariable variable=INIT_OK]true"
+              displayName: Initialize against the test state
+              env:
+                AWS_ACCESS_KEY_ID: $(LZ_TEST_STATE_ACCESS_KEY_ID)
+                AWS_SECRET_ACCESS_KEY: $(LZ_TEST_STATE_SECRET_ACCESS_KEY)
+                AWS_EC2_METADATA_DISABLED: 'true'
+
+            - bash: |
+                set -euo pipefail
+                tofu -chdir=src plan \
+                  -input=false \
+                  -no-color \
+                  -var-file="$RENDERED_TFVARS" \
+                  -out=tfplan
+              displayName: Create plan
+              env:
+                AWS_ACCESS_KEY_ID: $(LZ_TEST_STATE_ACCESS_KEY_ID)
+                AWS_SECRET_ACCESS_KEY: $(LZ_TEST_STATE_SECRET_ACCESS_KEY)
+                AWS_EC2_METADATA_DISABLED: 'true'
+                SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+            - bash: node bin/opnsense-image.mjs verify "$AGENT_TEMPDIRECTORY/opnsense.lock.json"
+              displayName: Check image against the original selection before Apply
+
+            - bash: tofu -chdir=src apply -input=false -no-color -auto-approve -parallelism=2 tfplan
+              displayName: Apply the plan
+              env:
+                AWS_ACCESS_KEY_ID: $(LZ_TEST_STATE_ACCESS_KEY_ID)
+                AWS_SECRET_ACCESS_KEY: $(LZ_TEST_STATE_SECRET_ACCESS_KEY)
+                AWS_EC2_METADATA_DISABLED: 'true'
+                SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+            - bash: |
+                set -euo pipefail
+                tofu -chdir=src destroy \
+                  -input=false \
+                  -no-color \
+                  -auto-approve \
+                  -parallelism=2 \
+                  -exclude=module.governance \
+                  -var-file="$RENDERED_TFVARS"
+              displayName: Destroy everything except the folder skeleton
+              condition: and(always(), eq(variables['INIT_OK'], 'true'))
+              env:
+                AWS_ACCESS_KEY_ID: $(LZ_TEST_STATE_ACCESS_KEY_ID)
+                AWS_SECRET_ACCESS_KEY: $(LZ_TEST_STATE_SECRET_ACCESS_KEY)
+                AWS_EC2_METADATA_DISABLED: 'true'
+                SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+            - bash: |
+                set -euo pipefail
+                summary="$AGENT_TEMPDIRECTORY/leftover-resources.md"
+                {
+                  echo "## Resources still present in the test organization"
+                  echo
+                  echo '```'
+                  tofu -chdir=src state list || echo "State could not be read."
+                  echo '```'
+                } > "$summary"
+                cat "$summary"
+                echo "##vso[task.uploadsummary]$summary"
+              displayName: Report what is left behind
+              condition: and(failed(), eq(variables['INIT_OK'], 'true'))
+              env:
+                AWS_ACCESS_KEY_ID: $(LZ_TEST_STATE_ACCESS_KEY_ID)
+                AWS_SECRET_ACCESS_KEY: $(LZ_TEST_STATE_SECRET_ACCESS_KEY)
+                AWS_EC2_METADATA_DISABLED: 'true'
